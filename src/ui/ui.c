@@ -31,6 +31,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 #include <gtk/gtk.h>
+#include <glib/gstdio.h>
 #include <stdlib.h>
 #include <X11/Xlib.h>
 #include <regex.h>
@@ -105,6 +106,28 @@ GtkCheckButton *cb_ieee80211n;
 GtkCheckButton *cb_ieee80211ac;
 GtkCheckButton *cb_ieee80211ax;
 
+GtkCheckButton *cb_mitm;
+GtkCheckButton *cb_mitm_quic;
+GtkEntry *entry_mitm_port;
+GtkComboBox *combo_mitm_scope;
+GtkButton *button_mitm;
+
+/* Set once the nft redirect is actually installed. Kept in sync with the
+   helper, never guessed from the checkbox: the user can apply/remove it
+   while the hotspot runs. */
+static gboolean mitm_active = FALSE;
+/* MitM job captured at Create time (main thread) and applied by the worker
+   thread once create_ap reports the AP is up. */
+static gboolean mitm_pending = FALSE;
+static int mitm_pending_port = 0;
+static int mitm_pending_quic = 0;
+static char mitm_pending_scope[8] = "web";
+
+/* Defined below; declared here because the create/stop handlers come first. */
+static int mitm_execute(gboolean enable, int port, const char *scope, int quic);
+static void mitm_report(gboolean on, gboolean ok);
+static gboolean mitm_capture_pending(void);
+
 GtkProgressBar *progress_bar;
 
 GtkLabel *label_status;
@@ -140,6 +163,11 @@ static ConfigValues configValues;
 
 static void *stopHp(void *) {
     if(running_info[0]!=NULL){
+        /* tear the redirect down first: create_ap removing ap0 leaves the
+           nft table pointing at an interface that no longer exists */
+        if(mitm_active)
+            mitm_report(FALSE, mitm_execute(FALSE, 0, "web", 0) == 0);
+
         gtk_label_set_label(label_status,"Stopping ...");
         start_pb_pulse();
         lock_all_views(TRUE);
@@ -165,6 +193,9 @@ static void on_create_hp_clicked(GtkWidget *widget, gpointer data) {
     else{
         set_error_text("");
     }
+
+    if(!mitm_capture_pending())
+        return;
 
 
     if(startShell(build_wh_mkconfig_command(&configValues)) != 0){
@@ -192,6 +223,237 @@ static void on_qr_open_click(GtkWidget *widget, gpointer data){
 
     char* image_path = generate_qr_image(configValues.ssid,"WPA",configValues.pass);
     open_qr(widget,data,image_path);
+}
+
+
+/* ---------------- MitM redirect (transparent proxy over the hotspot) ------
+ *
+ * The rules themselves live in a separate nft table owned by the
+ * wihotspot-mitm helper, so create_ap's iptables chains are never touched and
+ * "Remove" is a plain table delete. The helper auto-detects the interface that
+ * is actually beaconing (ap0 with a virtual iface, the wifi iface with
+ * --no-virt), which is why nothing here has to track NO_VIRT.
+ */
+
+#define MITM_HELPER "wihotspot-mitm"
+
+static void mitm_config_path(char *buf, size_t len){
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+
+    if (xdg != NULL && *xdg != '\0')
+        snprintf(buf, len, "%s/wihotspot/mitm.conf", xdg);
+    else
+        snprintf(buf, len, "%s/.config/wihotspot/mitm.conf", home != NULL ? home : ".");
+}
+
+static void mitm_save_settings(void){
+    GKeyFile *kf;
+    char path[512];
+    char *dir, *data;
+    gsize len = 0;
+
+    if (entry_mitm_port == NULL)
+        return;
+
+    kf = g_key_file_new();
+    g_key_file_set_boolean(kf, "mitm", "enabled",
+                           gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(cb_mitm)));
+    g_key_file_set_integer(kf, "mitm", "port", atoi(gtk_entry_get_text(entry_mitm_port)));
+    g_key_file_set_string(kf, "mitm", "scope",
+                          gtk_combo_box_get_active(combo_mitm_scope) == 1 ? "all" : "web");
+    g_key_file_set_boolean(kf, "mitm", "quic_drop",
+                           gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(cb_mitm_quic)));
+
+    data = g_key_file_to_data(kf, &len, NULL);
+    mitm_config_path(path, sizeof path);
+    dir = g_path_get_dirname(path);
+    g_mkdir_with_parents(dir, 0700);
+    if (data != NULL)
+        g_file_set_contents(path, data, (gssize) len, NULL);
+
+    g_free(dir);
+    g_free(data);
+    g_key_file_free(kf);
+}
+
+static void mitm_load_settings(void){
+    GKeyFile *kf;
+    char path[512];
+    char *scope;
+    GError *err = NULL;
+    gboolean quic = TRUE;
+    int port;
+
+    mitm_config_path(path, sizeof path);
+    kf = g_key_file_new();
+
+    if (g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, NULL)) {
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(cb_mitm),
+            g_key_file_get_boolean(kf, "mitm", "enabled", NULL));
+
+        port = g_key_file_get_integer(kf, "mitm", "port", NULL);
+        if (port < 1 || port > 65535)
+            port = 8080;
+        char *txt = g_strdup_printf("%d", port);
+        gtk_entry_set_text(entry_mitm_port, txt);
+        g_free(txt);
+
+        scope = g_key_file_get_string(kf, "mitm", "scope", NULL);
+        gtk_combo_box_set_active(combo_mitm_scope,
+            (scope != NULL && strcmp(scope, "all") == 0) ? 1 : 0);
+        g_free(scope);
+
+        /* Missing key means "first run": default the QUIC drop to on */
+        quic = g_key_file_get_boolean(kf, "mitm", "quic_drop", &err);
+        if (err != NULL) {
+            quic = TRUE;
+            g_error_free(err);
+        }
+    }
+
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(cb_mitm_quic), quic);
+    g_key_file_free(kf);
+}
+
+static void mitm_update_sensitivity(void){
+    gboolean on = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(cb_mitm));
+
+    gtk_widget_set_sensitive(GTK_WIDGET(entry_mitm_port), on);
+    gtk_widget_set_sensitive(GTK_WIDGET(combo_mitm_scope), on);
+    gtk_widget_set_sensitive(GTK_WIDGET(cb_mitm_quic), on);
+}
+
+static const char *mitm_scope(void){
+    return gtk_combo_box_get_active(combo_mitm_scope) == 1 ? "all" : "web";
+}
+
+/* Runs the helper and streams its output into the log view. Safe to call from
+   the worker threads (append_log_line marshals to the main loop). */
+static int mitm_execute(gboolean enable, int port, const char *scope, int quic){
+    char cmd[512], full[640], line[BUFSIZE];
+    FILE *fp;
+
+    if (enable)
+        snprintf(cmd, sizeof cmd, "pkexec --user root %s up %d %s %d",
+                 MITM_HELPER, port, scope, quic);
+    else
+        snprintf(cmd, sizeof cmd, "pkexec --user root %s down", MITM_HELPER);
+
+    append_log_line(cmd);
+    snprintf(full, sizeof full, "{ %s ; } 2>&1", cmd);
+
+    clear_last_shell_error();
+    if ((fp = popen(full, "r")) == NULL)
+        return -1;
+
+    while (fgets(line, sizeof line, fp) != NULL) {
+        line[strcspn(line, "\n")] = '\0';
+        if (line[0] != '\0') {
+            append_log_line(line);
+            record_shell_error_line(line);
+        }
+    }
+
+    return pclose(fp) == 0 ? 0 : -1;
+}
+
+typedef struct {
+    gboolean on;
+    gboolean ok;
+} MitmOutcome;
+
+static gboolean mitm_outcome_idle(gpointer data){
+    MitmOutcome *o = data;
+
+    if (o->ok) {
+        mitm_active = o->on;
+        gtk_button_set_label(button_mitm, o->on ? "Disable MitM" : "Enable MitM");
+        if (o->on)
+            set_error_text("");
+    } else {
+        const char *err = get_last_shell_error();
+        set_error_text(err != NULL ? err : "MitM redirect failed");
+    }
+
+    gtk_widget_set_sensitive(GTK_WIDGET(button_mitm), running_info[0] != NULL);
+    g_free(o);
+    return G_SOURCE_REMOVE;
+}
+
+static void mitm_report(gboolean on, gboolean ok){
+    MitmOutcome *o = g_new0(MitmOutcome, 1);
+    o->on = on;
+    o->ok = ok;
+    g_idle_add(mitm_outcome_idle, o);
+}
+
+typedef struct {
+    gboolean enable;
+    int port;
+    int quic;
+    char scope[8];
+} MitmJob;
+
+static void *mitm_worker(void *arg){
+    MitmJob *j = arg;
+    int rc = mitm_execute(j->enable, j->port, j->scope, j->quic);
+
+    mitm_report(j->enable, rc == 0);
+    g_free(j);
+    return NULL;
+}
+
+static void mitm_apply(gboolean enable){
+    MitmJob *j;
+    int port = atoi(gtk_entry_get_text(entry_mitm_port));
+
+    if (port < 1 || port > 65535) {
+        set_error_text("Invalid MitM port (1-65535)");
+        return;
+    }
+
+    j = g_new0(MitmJob, 1);
+    j->enable = enable;
+    j->port = port;
+    j->quic = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(cb_mitm_quic)) ? 1 : 0;
+    snprintf(j->scope, sizeof j->scope, "%s", mitm_scope());
+
+    gtk_label_set_label(label_status,
+        enable ? "Enabling MitM redirect..." : "Disabling MitM redirect...");
+    gtk_widget_set_sensitive(GTK_WIDGET(button_mitm), FALSE);
+    g_thread_new("mitm", mitm_worker, j);
+}
+
+/* Called from the Create handler (main thread) so the worker never touches
+   widgets. Returns FALSE when the port is not usable. */
+static gboolean mitm_capture_pending(void){
+    int port = atoi(gtk_entry_get_text(entry_mitm_port));
+
+    mitm_pending = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(cb_mitm));
+    mitm_save_settings();
+
+    if (!mitm_pending)
+        return TRUE;
+
+    if (port < 1 || port > 65535) {
+        set_error_text("Invalid MitM port (1-65535)");
+        return FALSE;
+    }
+
+    mitm_pending_port = port;
+    mitm_pending_quic = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(cb_mitm_quic)) ? 1 : 0;
+    snprintf(mitm_pending_scope, sizeof mitm_pending_scope, "%s", mitm_scope());
+    return TRUE;
+}
+
+static void on_mitm_apply_clicked(GtkWidget *widget, gpointer data){
+    mitm_apply(!mitm_active);
+}
+
+static void on_mitm_settings_changed(GtkWidget *widget, gpointer data){
+    mitm_update_sensitivity();
+    mitm_save_settings();
 }
 
 
@@ -522,6 +784,12 @@ int initUi(int argc, char *argv[]){
     cb_ieee80211ac= (GtkCheckButton *) gtk_builder_get_object(builder, "cb_ieee80211ac");
     cb_ieee80211ax= (GtkCheckButton *) gtk_builder_get_object(builder, "cb_ieee80211ax");
 
+    cb_mitm = (GtkCheckButton *) gtk_builder_get_object(builder, "cb_mitm");
+    cb_mitm_quic = (GtkCheckButton *) gtk_builder_get_object(builder, "cb_mitm_quic");
+    entry_mitm_port = (GtkEntry *) gtk_builder_get_object(builder, "entry_mitm_port");
+    combo_mitm_scope = (GtkComboBox *) gtk_builder_get_object(builder, "combo_mitm_scope");
+    button_mitm = (GtkButton *) gtk_builder_get_object(builder, "button_mitm");
+
     rb_freq_auto = (GtkRadioButton *) gtk_builder_get_object(builder, "rb_freq_auto");
     rb_freq_2 = (GtkRadioButton *) gtk_builder_get_object(builder, "rb_freq_2");
     rb_freq_5 = (GtkRadioButton *) gtk_builder_get_object(builder, "rb_freq_5");
@@ -562,6 +830,12 @@ int initUi(int argc, char *argv[]){
 
     g_signal_connect (entry_gateway, "changed", G_CALLBACK(entry_gateway_warn), NULL);
 
+    g_signal_connect (button_mitm, "clicked", G_CALLBACK(on_mitm_apply_clicked), NULL);
+    g_signal_connect (cb_mitm, "toggled", G_CALLBACK(on_mitm_settings_changed), NULL);
+    g_signal_connect (cb_mitm_quic, "toggled", G_CALLBACK(on_mitm_settings_changed), NULL);
+    g_signal_connect (combo_mitm_scope, "changed", G_CALLBACK(on_mitm_settings_changed), NULL);
+    g_signal_connect (entry_mitm_port, "changed", G_CALLBACK(on_mitm_settings_changed), NULL);
+
     g_signal_connect (rb_freq_2, "toggled", G_CALLBACK(update_freq_toggle), NULL);
     g_signal_connect (rb_freq_5, "toggled", G_CALLBACK(update_freq_toggle), NULL);
     g_signal_connect (rb_freq_auto, "toggled", G_CALLBACK(update_freq_toggle), NULL);
@@ -573,6 +847,11 @@ int initUi(int argc, char *argv[]){
     init_interface_list();
     init_ui_from_config();
     select_default_interfaces();
+
+    /* Settings live in the user's config, not in /etc/create_ap.conf, which
+       create_ap rewrites on every Create */
+    mitm_load_settings();
+    mitm_update_sensitivity();
 
 
     gtk_main();
@@ -785,6 +1064,8 @@ void lock_running_views(gboolean set_lock){
         gtk_widget_set_sensitive ((GtkWidget*)combo_wifi, FALSE);
 
         gtk_widget_set_sensitive ((GtkWidget*)tv_mac_filter, FALSE);
+
+        gtk_widget_set_sensitive ((GtkWidget*)button_mitm, TRUE);
     } else{
         gtk_editable_set_editable( (GtkEditable*)entry_ssd,TRUE);
         gtk_editable_set_editable( (GtkEditable*)entry_pass,TRUE);
@@ -795,6 +1076,13 @@ void lock_running_views(gboolean set_lock){
 
         gtk_widget_set_sensitive ((GtkWidget*)combo_internet, TRUE);
         gtk_widget_set_sensitive ((GtkWidget*)combo_wifi, TRUE);
+
+        gtk_widget_set_sensitive ((GtkWidget*)button_mitm, FALSE);
+
+        if(mitm_active){
+            mitm_active = FALSE;
+            gtk_button_set_label(button_mitm, "Enable MitM");
+        }
 
         if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(cb_mac_filter)))
             gtk_widget_set_sensitive ((GtkWidget*)tv_mac_filter, TRUE);
@@ -892,6 +1180,14 @@ static void *run_create_hp_shell(void *cmd) {
         if (!ap_enabled && strstr(buf, AP_ENABLED) != NULL) {
             ap_enabled = 1;
             init_running_info(NULL);
+
+            /* AP is beaconing now, so the helper can find its interface */
+            if (mitm_pending) {
+                int rc;
+                mitm_pending = FALSE;
+                rc = mitm_execute(TRUE, mitm_pending_port, mitm_pending_scope, mitm_pending_quic);
+                mitm_report(TRUE, rc == 0);
+            }
         }
     }
 

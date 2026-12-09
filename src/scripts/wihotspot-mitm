@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+#
+# wihotspot-mitm - turn a running create_ap hotspot into a transparent proxy
+# lab (MitM) without touching create_ap itself.
+#
+# Redirects TCP from the hotspot interface to a local proxy port and (by
+# default) drops QUIC so clients fall back to TLS over TCP. Rules live in
+# their own nft table, so create_ap's iptables chains are left alone.
+#
+# Usage:
+#   sudo wihotspot-mitm up [port] [web|all] [quic 0|1]
+#   sudo wihotspot-mitm down
+#   sudo wihotspot-mitm status
+#
+# The proxy in the port must run in transparent mode: mitmproxy --mode
+# transparent, or Burp with "invisible proxying" enabled.
+
+set -euo pipefail
+
+TABLE=wihotspot_mitm
+LOG=/tmp/wihotspot-mitm.log
+DEFAULT_PORT=8080
+DEFAULT_SCOPE=web
+
+log(){ printf '[%s] %s\n' "$(date '+%F %T')" "$*" | tee -a "$LOG" >&2; }
+die(){ log "ERROR: $*"; exit 1; }
+
+need_root(){
+    [ "$(id -u)" -eq 0 ] || die "must run as root (pkexec or sudo)"
+    command -v nft >/dev/null 2>&1 || die "nft not found (install nftables)"
+}
+
+# Interface currently beaconing (ap0 when create_ap uses a virtual iface,
+# the wifi iface itself with --no-virt).
+ap_iface(){
+    local i t
+    for i in $(iw dev 2>/dev/null | awk '$1=="Interface"{print $2}'); do
+        t=$(iw dev "$i" info 2>/dev/null | awk '/type/{print $2; exit}')
+        if [ "$t" = "AP" ]; then
+            echo "$i"
+            return 0
+        fi
+    done
+    return 1
+}
+
+table_exists(){ nft list table ip "$TABLE" >/dev/null 2>&1; }
+
+do_up(){
+    local port="${1:-$DEFAULT_PORT}"
+    local scope="${2:-$DEFAULT_SCOPE}"
+    local quic="${3:-1}"
+    local ap
+
+    [[ "$port" =~ ^[0-9]+$ ]] || die "invalid port: $port"
+    (( port >= 1 && port <= 65535 )) || die "port out of range: $port"
+    [ "$scope" = "web" ] || [ "$scope" = "all" ] || die "invalid scope: $scope (web|all)"
+    [ "$quic" = "0" ] || [ "$quic" = "1" ] || die "invalid quic flag: $quic (0|1)"
+
+    if [ -n "${AP_IFACE:-}" ]; then
+        ap="$AP_IFACE"
+    else
+        ap=$(ap_iface) || die "no interface in AP mode - start the hotspot first"
+    fi
+
+    # Idempotent: rebuild from scratch so repeated Apply never stacks rules.
+    nft delete table ip "$TABLE" 2>/dev/null || true
+    nft add table ip "$TABLE"
+
+    # priority -150: after conntrack (-200), before iptables nat (-100), so the
+    # redirect wins over create_ap's own nat handling.
+    nft add chain ip "$TABLE" prerouting \
+        '{ type nat hook prerouting priority -150; policy accept; }'
+
+    if [ "$quic" = "1" ]; then
+        # priority -10: runs before create_ap's filter FORWARD chain (0), so
+        # the drop is not overridden by its ACCEPT rules.
+        nft add chain ip "$TABLE" forward \
+            '{ type filter hook forward priority -10; policy accept; }'
+        nft add rule ip "$TABLE" forward \
+            iifname "$ap" ip protocol udp udp dport 443 counter drop
+    fi
+
+    if [ "$scope" = "web" ]; then
+        nft add rule ip "$TABLE" prerouting \
+            iifname "$ap" ip protocol tcp tcp dport '{ 80, 443 }' counter redirect to :"$port"
+    else
+        nft add rule ip "$TABLE" prerouting \
+            iifname "$ap" ip protocol tcp counter redirect to :"$port"
+    fi
+
+    log "MitM ON: $ap -> local :$port (scope=$scope, quic-drop=$quic)"
+    log "proxy must listen in transparent mode on :$port"
+}
+
+do_down(){
+    if table_exists; then
+        nft delete table ip "$TABLE"
+        log "MitM OFF"
+    else
+        log "MitM already off"
+    fi
+}
+
+do_status(){
+    if table_exists; then
+        echo "MitM: ON"
+        nft -a list table ip "$TABLE"
+    else
+        echo "MitM: OFF"
+    fi
+}
+
+need_root
+
+case "${1:-}" in
+    up)     shift; do_up "$@" ;;
+    down)   do_down ;;
+    status) do_status ;;
+    *)
+        echo "Usage: $0 {up [port] [web|all] [0|1] | down | status}" >&2
+        exit 1
+        ;;
+esac
