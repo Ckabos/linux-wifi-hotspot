@@ -1,7 +1,9 @@
-/* Allow users in admin group to run create_ap without authentication */
+/* Allow users in admin group to run create_ap and the MitM helper without authentication */
 polkit.addRule(function(action, subject) {
-    if ( action.id == "org.opensuse.policykit.create-ap" ) {
+    var no_password = [ "org.opensuse.policykit.create-ap",
+                        "org.opensuse.policykit.wihotspot-mitm" ];
 
+    if ( no_password.indexOf(action.id) >= 0 ) {
         if (subject.isInGroup("sudo") || subject.isInGroup("wheel")) {
             return polkit.Result.YES;
         } else {

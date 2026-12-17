@@ -13,6 +13,7 @@ install:
 	install -CDm644 bash_completion $(DESTDIR)$(PREFIX)/share/bash-completion/completions/create_ap
 	install -CDm644 README.md $(DESTDIR)$(PREFIX)/share/doc/create_ap/README.md
 	install -CDm755 wihotspot $(DESTDIR)$(BINDIR)/wihotspot
+	install -CDm755 wihotspot-mitm $(DESTDIR)$(BINDIR)/wihotspot-mitm
 
 install-cli-only:
 	install -CDm755 create_ap $(DESTDIR)$(BINDIR)/create_ap
@@ -28,3 +29,4 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/share/bash-completion/completions/create_ap
 	rm -f $(DESTDIR)$(PREFIX)/share/doc/create_ap/README.md
 	rm -f $(DESTDIR)$(BINDIR)/wihotspot
+	rm -f $(DESTDIR)$(BINDIR)/wihotspot-mitm
